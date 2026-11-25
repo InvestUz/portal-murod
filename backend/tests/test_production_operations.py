@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,8 @@ from operations.volume_archive import pack,unpack
 from operations.backup import authenticate,file_digest,signature,prune_backups,restore_backup,key_header
 
 ROOT=Path(__file__).resolve().parents[2]
+linux_only=pytest.mark.skipif(sys.platform!='linux',reason='Parser sandbox (seccomp) requires Linux')
+posix_modes=pytest.mark.skipif(os.name!='posix',reason='Asserts POSIX 0600 file modes, which Windows does not provide')
 
 
 @pytest.fixture
@@ -34,6 +37,7 @@ def installation_root(tmp_path):
     return root,cert,private
 
 
+@posix_modes
 def test_configuration_creates_independent_private_secrets_and_validates_real_tls(installation_root):
     root,cert,key=installation_root
     result=configure(root,'https://portal.test.internal','10.20.0.10',['10.20.0.0/16','10.8.0.0/24'],cert,key)
@@ -46,6 +50,7 @@ def test_configuration_creates_independent_private_secrets_and_validates_real_tl
     assert len((root/'.deploy/keys/backup.key').read_bytes())==32
     nginx=(root/'.deploy/nginx.conf').read_text()
     assert 'allow 10.8.0.0/24;' in nginx and 'deny all;' in nginx and '@@' not in nginx
+    assert 'error_page 413 @upload_too_large;' in nginx and 'default_type application/json;' in nginx  # rendered config keeps the JSON 413
     original=(root/'.deploy/portal.env').read_bytes()
     with pytest.raises(ConfigurationError,match='already exists'):configure(root,'https://portal.test.internal','10.20.0.10',['10.20.0.0/16'],cert,key)
     assert (root/'.deploy/portal.env').read_bytes()==original
@@ -98,6 +103,7 @@ def test_real_codec_subprocess_uses_stdin_key_and_authenticates():
     assert invalid.returncode!=0 and invalid.stdout==b'' and key not in invalid.stderr
 
 
+@posix_modes
 def test_private_volume_round_trip_preserves_old_version_bytes(tmp_path):
     source=tmp_path/'source';(source/'quarantine/2026').mkdir(parents=True)
     (source/'quarantine/2026/old.upload').write_bytes(b'old immutable document bytes')
@@ -152,12 +158,29 @@ def test_retention_preserves_recent_minimum_and_unrelated_directories(tmp_path):
     assert len(list(tmp_path.glob('2026*')))==3 and (unrelated/'keep.txt').exists()
 
 
-def test_dockerfile_runtime_has_no_node_and_build_args_are_global():
+def test_dockerfile_never_installs_node_and_build_args_are_global():
     dockerfile=(ROOT/'Dockerfile').read_text();prefix=dockerfile.split('FROM ',1)[0]
-    assert 'ARG PYTHON_IMAGE=' in prefix and 'ARG NODE_IMAGE=' in prefix
+    assert 'ARG PYTHON_IMAGE=' in prefix and 'ARG NODE_IMAGE' not in dockerfile
     runtime=dockerfile.split('FROM ${PYTHON_IMAGE} AS api',1)[1]
-    assert 'COPY --from=frontend /build/frontend-dist' in runtime
-    assert 'COPY --from=frontend /usr/local/bin/node' not in runtime
+    assert 'COPY --from=frontend /check/frontend-dist ./frontend-dist' in runtime
+    instructions=[line for line in dockerfile.splitlines() if line and not line.startswith('#')]
+    assert not [line for line in instructions if re.search(r'\b(node|npm|npx|yarn|pnpm)\b',line)]
+    assert 'RUN python operations/frontend_dist.py --root /check' in dockerfile
+
+
+def test_server_side_has_no_javascript():
+    """Owner rule: JavaScript/TypeScript only in the apps/web browser frontend, never on the server."""
+    tracked=subprocess.run(['git','ls-files','-z'],cwd=ROOT,capture_output=True,check=True).stdout.decode().split('\0')
+    scripts=[name for name in tracked if re.search(r'\.(c|m)?(j|t)sx?$',name)]
+    assert scripts and all(name.startswith('apps/web/') for name in scripts),[n for n in scripts if not n.startswith('apps/web/')]
+    import yaml
+    compose=yaml.safe_load((ROOT/'compose.yaml').read_text())
+    assert not [name for name in compose['services'] if 'node' in name or 'frontend' in name]
+    assert 'NODE_IMAGE' not in (ROOT/'compose.yaml').read_text()
+    server_python=[*ROOT.joinpath('backend').rglob('*.py'),*ROOT.joinpath('operations').rglob('*.py'),*ROOT.joinpath('scripts').glob('*.py'),ROOT/'portalctl']
+    pattern=re.compile(r"['\"](node|npm|npx|yarn|pnpm)['\"]|require\(['\"]node:")
+    offenders=[str(path.relative_to(ROOT)) for path in server_python if 'tests' not in path.parts and not path.name.startswith('test_') and pattern.search(path.read_text(encoding='utf-8'))]
+    assert offenders==[]
 
 def test_origin_is_canonical_for_browser_csrf():
     assert validate_origin('https://PORTAL.Example:443/')[0]=='https://portal.example'
@@ -183,6 +206,7 @@ def test_operator_environment_cannot_override_generated_configuration(installati
     assert 'APP_ORIGIN' not in controller.process_environment and 'COMPOSE_FILE' not in controller.process_environment
     assert controller.environment['APP_ORIGIN']=='https://portal.test.internal'
 
+@linux_only
 def test_real_parser_seccomp_blocks_network_and_parent_signals():
     script='''
 import errno,json,os,socket,subprocess
@@ -201,6 +225,7 @@ print(json.dumps(result))
     assert json.loads(value.stdout)=={'networkBlocked':True,'parentSignalsBlocked':True,'ordinaryChildWorks':True}
 
 
+@linux_only
 def test_parser_refuses_work_when_seccomp_library_is_missing():
     script='''
 import ctypes,ctypes.util
@@ -291,7 +316,7 @@ def test_backup_containers_never_write_plaintext_streams_into_docker_logs():
 
 def test_every_runtime_base_image_is_fixed_by_registry_digest():
     images=json.loads((ROOT/'deploy/images.lock.json').read_text())['images']
-    assert set(images)=={'postgres','python','node','nginx','clamav'}
+    assert set(images)=={'postgres','python','nginx','clamav'}
     for reference in images.values():assert '@sha256:' in reference and len(reference.rsplit(':',1)[1])==64
 
 def test_tmpfs_options_are_single_absolute_mount_entries():
@@ -360,3 +385,49 @@ def test_configuration_allows_isolated_recovery_project_and_rejects_command_text
     configure(root, 'https://portal.test.internal', '127.0.0.1', ['127.0.0.1/32'], cert, key, project_name='portal-recovery-acceptance')
     from operations.configuration import read_environment
     assert read_environment(root/'.deploy/portal.env')['COMPOSE_PROJECT_NAME'] == 'portal-recovery-acceptance'
+
+
+@posix_modes
+def test_release_files_become_readable_for_container_users_but_secrets_stay_private(tmp_path):
+    from operations.control import make_release_readable
+    (tmp_path/'deploy/postgres').mkdir(parents=True);(tmp_path/'.deploy').mkdir(mode=0o700)
+    script=tmp_path/'deploy/postgres/01-roles.sh';script.write_text('#!/bin/sh\n')
+    secret=tmp_path/'.deploy/portal.env';secret.write_text('SYNTHETIC=1\n')
+    manifest=tmp_path/'RELEASE-MANIFEST.json';manifest.write_text('{}')
+    for path in [script,secret,manifest]:path.chmod(0o600)
+    for path in [tmp_path/'deploy',tmp_path/'deploy/postgres']:path.chmod(0o700)
+    make_release_readable(tmp_path,{'sha256':{'deploy/postgres/01-roles.sh':''}})
+    assert script.stat().st_mode & 0o777==0o644 and manifest.stat().st_mode & 0o777==0o644
+    assert (tmp_path/'deploy').stat().st_mode & 0o777==0o755 and (tmp_path/'deploy/postgres').stat().st_mode & 0o777==0o755
+    assert secret.stat().st_mode & 0o777==0o600 and (tmp_path/'.deploy').stat().st_mode & 0o777==0o700
+
+
+def test_readiness_probe_leaves_stdin_for_the_administrator_password(installation_root,monkeypatch):
+    from types import SimpleNamespace
+    from operations.control import Controller
+    root,cert,key=installation_root
+    configure(root,'https://portal.test.internal','127.0.0.1',['127.0.0.1/32'],cert,key)
+    controller=Controller(root);seen=[]
+    def run(arguments,**kwargs):seen.append(kwargs.get('stdin'));return SimpleNamespace(returncode=0)
+    monkeypatch.setattr('operations.control.subprocess.run',run)
+    controller.wait_ready()
+    assert seen==[subprocess.DEVNULL]
+
+
+def test_nginx_resolves_the_api_container_again_after_its_restart():
+    template=(ROOT/'deploy/nginx.conf.in').read_text()
+    assert 'resolver 127.0.0.11 valid=10s ipv6=off;' in template and 'set $portal_api http://app:8000;' in template
+    assert template.count('proxy_pass $portal_api;')==template.count('proxy_pass ')==3  # a literal upstream would pin the first address
+
+
+def test_nginx_answers_oversize_uploads_with_the_api_error_shape():
+    import json,re
+    template=(ROOT/'deploy/nginx.conf.in').read_text()
+    assert re.search(r'client_max_body_size 21m;',template)  # 20 MB file plus multipart overhead
+    named=re.search(r'location @upload_too_large \{(.*?)\n    \}',template,re.S).group(1)
+    assert 'default_type application/json;' in named and 'X-Content-Type-Options "nosniff" always;' in named and 'Cache-Control "no-store" always;' in named
+    body=re.search(r"return 413 '(.*)';",named).group(1)
+    assert json.loads(body)=={'code':'UPLOAD_SIZE_LIMIT'}
+    server=template[template.index('server {'):]
+    assert server.index('error_page 413 @upload_too_large;')<server.index('location ^~ /api/internal/')  # declared once for the whole server
+    assert template.count('error_page 413')==1 and 'proxy_intercept_errors' not in template  # application answers are never rewritten

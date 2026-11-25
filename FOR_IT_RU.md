@@ -1,5 +1,7 @@
 # Передача Toshkent Invest в ИТ — 0.3.0-rc.12
 
+> Начните с [server-handoff/handout.md](server-handoff/handout.md): единый документ передачи, установки и приёмки релиза **0.3.0-rc.13**. Результаты проверок ниже относятся к rc.12.
+
 Дата: 03.11.2026. По последнему решению владельца полную штатную установку/приёмку на Linux выполняет ИТ-служба. Это исходники Python backend/worker, статический frontend, миграции и установочные инструменты, а не уже развёрнутый корпоративный сервер и не офлайн-набор контейнеров.
 
 Локально подтверждены: 299 тестов на PostgreSQL без пропусков; TypeScript/ESLint/component/build; Ruff/Bandit High/Medium=0, Django/migrations/OpenAPI/types; base/prepared/final security gate без High/Critical; настоящий HTTPS трёх ролей, ClamAV/OCR/публикация/поиск; зашифрованное восстановление в отдельные тома. Полные границы и датированные доказательства: [статус](docs/RC12_TECHNICAL_STATUS_RU.md), [сводка](docs/verification/2026-11-03-rc12-summary.json). Три Medium одноразового npm builder остаются видимыми. Это не независимый пентест.
@@ -36,6 +38,6 @@
 3. В постоянном каталоге задать реальные параметры компании и установить по [HANDOVER_RU.md](HANDOVER_RU.md). Синтетические аккаунты, сертификаты и данные разработчика не поставляются.
 4. Проверить офис/VPN/TLS/ACL, приёмку реальных сканов, оповещения, копии и восстановление на другом физическом сервере. Утвердить RPO/RTO и эксплуатационный допуск до реальных данных.
 
-PostgreSQL остаётся 17.11, но использует signed-APK storage family `postgresql17-apk-alpine3.24`. Прежние upstream/Debian/Alpine PGDATA не подключать к новой сборке: только отдельный логический перенос по [POSTGRES_MIGRATION_RU.md](docs/POSTGRES_MIGRATION_RU.md). Автоматический update/restore запрещает несовместимое семейство; manifest копий не редактировать для обхода.
+PostgreSQL — 17.12 (пакет 17.11-r0 удалён из Alpine 3.24; минорное обновление в той же линии хранения), но использует signed-APK storage family `postgresql17-apk-alpine3.24`. Прежние upstream/Debian/Alpine PGDATA не подключать к новой сборке: только отдельный логический перенос по [POSTGRES_MIGRATION_RU.md](docs/POSTGRES_MIGRATION_RU.md). Автоматический update/restore запрещает несовместимое семейство; manifest копий не редактировать для обхода.
 
 `technicalChecksPassed` полной Linux-команды здесь не заявлен. `productionApproved=false` сохраняется до внешнего допуска. Независимый пентест, DNS/TLS/VPN компании, целевая нагрузка, реальный OCR-корпус и второй физический recovery-хост локальными тестами не подтверждены.

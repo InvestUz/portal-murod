@@ -8,13 +8,12 @@ x-build: &build
   context: .
   target: api
   args:
-    NODE_IMAGE: ${NODE_IMAGE:?Pinned Node builder required}
     PYTHON_IMAGE: ${PYTHON_IMAGE:?Pinned Python required}
     POSTGRES_IMAGE: ${POSTGRES_IMAGE:?Pinned PostgreSQL base required}
 x-env: &env
   APP_ENV: production
   APP_ORIGIN: ${APP_ORIGIN:?Run portalctl configure}
-  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?Run portalctl configure}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?Run portalctl configure},app
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Run portalctl configure}
   WORKER_TOKEN: ${WORKER_TOKEN:?Run portalctl configure}
   EDGE_PROXY_TOKEN: ${EDGE_PROXY_TOKEN:?Run portalctl configure}
@@ -130,7 +129,7 @@ services:
     image: ${CLAMAV_IMAGE:?Pinned ClamAV required}
     volumes: [clamav-data:/var/lib/clamav]
     networks: [jobs, signatures-egress]
-    mem_limit: 3g
+    mem_limit: 4g
     pids_limit: 128
     logging: *logging
     restart: unless-stopped
@@ -166,15 +165,6 @@ services:
     volumes: [private-files:/var/lib/portal/files, backup-work:/var/lib/portal/backup-work]
     logging: {driver: none}
     profiles: [tools]
-  frontend-tools:
-    <<: *limits
-    image: ${PORTAL_IMAGE_PREFIX:-toshkent-invest-portal}-frontend-tools:${PORTAL_RELEASE:?Release required}
-    build:
-      <<: *build
-      target: frontend-tools
-    network_mode: none
-    profiles: [verification]
-    command: [node, --version]
   verification:
     <<: *limits
     image: ${PORTAL_IMAGE_PREFIX:-toshkent-invest-portal}-verification:${PORTAL_RELEASE:?Release required}
@@ -201,9 +191,8 @@ networks:
   database: {internal: true}
   jobs: {internal: true}
   web: {internal: true}
-  # Only the TLS proxy joins edge: Docker does not publish ports from internal-only networks.
-  edge: {}
   signatures-egress: {}
+  edge: {}
 volumes:
   postgres-data: {labels: *labels}
   private-files: {labels: *labels}

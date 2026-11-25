@@ -10,7 +10,7 @@ from .errors import PortalError
 from .models import AuditLog, RateLimit, WriteLock
 
 def audit(user, action, entity, entity_id='', fields=None, outcome='SUCCESS', metadata=None):
-    AuditLog.objects.create(actor=user if user and user.is_authenticated else None, action=action, entity_type=entity, entity_id=str(entity_id), changed_fields=list(fields or []), outcome=outcome, metadata=metadata or {})
+    AuditLog.objects.create(actor=user if user and user.is_authenticated else None, action=action, entity_type=entity, entity_id=str(entity_id)[:80], changed_fields=list(fields or []), outcome=outcome, metadata=metadata or {})
 
 @contextmanager
 def domain_write():
@@ -39,6 +39,11 @@ def throttle(key, limit, seconds):
         count = row.count
     if count > limit:
         raise PortalError('RATE_LIMITED', 429)
+
+def refund_throttle(key):
+    """Gives back one unit of a still-open window (a successful login must not use the failure budget)."""
+    digest = hmac.new(settings.SECRET_KEY.encode(), key.encode(), hashlib.sha256).hexdigest()
+    RateLimit.objects.filter(key=digest, expires_at__gt=timezone.now(), count__gt=0).update(count=F('count') - 1)
 
 def managed(user):
     return user.portal_account.role in {'HR','ADMIN'}

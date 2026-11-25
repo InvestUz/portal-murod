@@ -13,7 +13,13 @@ def normalize(value):
 
 def search_fold(value):
     # A search alias only: original extracted text and downloaded bytes stay unchanged.
-    return normalize(value).translate(str.maketrans({'ö':'o','ğ':'g','ş':'s','ç':'c','ў':'у','қ':'к','ғ':'г','ҳ':'х'}))
+    # Ø/⌀ (diameter on drawings) fold to o together with the Uzbek ö, so a query typed
+    # either way finds text that OCR rendered as Ø, ⌀, O or Ö.
+    return normalize(value).translate(str.maketrans({'ö':'o','ğ':'g','ş':'s','ç':'c','ў':'у','қ':'к','ғ':'г','ҳ':'х','ø':'o','⌀':'o'}))
+
+def storable_text(value):
+    """Extracted text as PostgreSQL can keep it: some PDFs yield NUL characters or lone UTF-16 surrogates."""
+    return re.sub(r'[\ud800-\udfff]', '\ufffd', value.replace('\x00', ''))
 
 def initials(value):
     return ''.join(x[0] for x in str(value).split()[:2]).upper()
@@ -48,6 +54,14 @@ def upcoming_birthday(birthday, now=None):
         target = occurrence(today.year + 1)
     return {'day': birthday.day, 'month': birthday.month, 'days': (target - today).days}
 
+FORMULA_START = r'^\s*[=+@\-\t\r]'
+PLAIN_PHONE = r'^\+\d[\d ()\-]*$'
+
 def spreadsheet_safe(value):
     value = str(value or '')
-    return "'" + value if re.match(r'^\s*[=+@\-\t\r]', value) else value
+    # Plain phone numbers contain no formula syntax and must survive export -> import unchanged.
+    return "'" + value if re.match(FORMULA_START, value) and not re.fullmatch(PLAIN_PHONE, value) else value
+
+def spreadsheet_restore(value):
+    # Inverse of the neutralising apostrophe (also for files exported before phones were exempted).
+    return value[1:] if value.startswith("'") and re.match(FORMULA_START, value[1:]) else value

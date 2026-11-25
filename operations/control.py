@@ -24,11 +24,28 @@ def verify_package(root):
     manifest=Path(root)/'RELEASE-MANIFEST.json'
     if not manifest.is_file():raise ConfigurationError('Use the packaged release, including RELEASE-MANIFEST.json')
     value=json.loads(manifest.read_text())
+    if not {'frontend-dist/index.html','frontend-dist/BUILD-PROVENANCE.json'}<=set(value.get('sha256',{})):
+        raise ConfigurationError('Release lacks the prebuilt frontend; package it with --include-frontend (servers never build JavaScript)')
     for name,expected in value['sha256'].items():
         path=Path(root)/name
         if not path.resolve().is_relative_to(Path(root).resolve()) or not path.is_file() or path.is_symlink():raise ConfigurationError('Release file missing/unsafe: '+name)
         if hashlib.sha256(path.read_bytes()).hexdigest()!=expected:raise ConfigurationError('Release file has changed: '+name)
     return value
+
+
+def make_release_readable(root,manifest):
+    """Image builds and bind mounts keep host file modes, and containers run as unprivileged users.
+    An archive unpacked with 0600 files or under a strict umask would fail inside them. Only files
+    listed in the verified manifest are touched; .deploy (secrets, keys, TLS) never is."""
+    root=Path(root).resolve();directories=set()
+    for name in [*manifest['sha256'],'RELEASE-MANIFEST.json']:
+        path=root/name
+        directories.update(parent for parent in path.parents if parent!=root and parent.is_relative_to(root))
+        mode=path.stat().st_mode & 0o7777
+        if mode & 0o444!=0o444:path.chmod(mode|0o444)
+    for directory in directories:
+        mode=directory.stat().st_mode & 0o7777
+        if mode & 0o555!=0o555:directory.chmod(mode|0o555)
 
 
 class Controller:
@@ -77,7 +94,7 @@ class Controller:
         args=['run','--rm','-T','--no-deps','app','python','backend/manage.py','verify_deployment']
         if pipeline:args.append('--pipeline')
         if files:args.append('--files')
-        done=subprocess.run(self.command(*args),cwd=self.root,env=self.process_environment,capture_output=True,timeout=1200,check=False)
+        done=subprocess.run(self.command(*args),cwd=self.root,env=self.process_environment,stdin=subprocess.DEVNULL,capture_output=True,timeout=1200,check=False)
         try:report=json.loads(done.stdout)
         except ValueError as error:raise ConfigurationError('Technical check did not produce a valid report') from error
         private_write(self.directory/'last-check.json',json.dumps(report,indent=2)+'\n')
@@ -109,7 +126,8 @@ class Controller:
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             command=self.command('exec','-T','app','python','operations/health.py','api-ready')
-            done=subprocess.run(command,cwd=self.root,env=self.process_environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
+            # `compose exec -T` forwards stdin: without DEVNULL it would swallow the password meant for --password-stdin.
+            done=subprocess.run(command,cwd=self.root,env=self.process_environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
             if done.returncode==0:return
             time.sleep(5)
         raise ConfigurationError('Readiness timed out. Check ClamAV signatures, worker health and private storage.')
@@ -117,7 +135,8 @@ class Controller:
 
 @contextmanager
 def operation_lock(directory):
-    import fcntl
+    try:import fcntl
+    except ImportError as error:raise ConfigurationError('This release requires Linux x86_64. On Windows Server, use a Linux virtual machine.') from error
     directory=Path(directory);directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     with open(directory/'operation.lock','a') as stream:
         try:fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -154,7 +173,7 @@ def preflight(controller,package=True):
     if platform.system()!='Linux' or platform.machine() not in {'x86_64','AMD64'}:
         raise ConfigurationError('This release requires Linux x86_64. On Windows Server, use a Linux virtual machine.')
     if sys.version_info<(3,10):raise ConfigurationError('Python 3.10+ is required on the host')
-    if package:verify_package(controller.root)
+    if package:make_release_readable(controller.root,verify_package(controller.root))
     if not shutil.which('docker'):raise ConfigurationError('IT must install Docker Engine with Compose v2 first')
     context=subprocess.run(['docker','context','inspect'],capture_output=True,timeout=15,check=False)
     try:endpoint=json.loads(context.stdout)[0]['Endpoints']['docker']['Host']
@@ -184,7 +203,7 @@ def install(controller,args):
     preflight(controller)
     try:
         controller.run('pull','clamav','proxy')
-        controller.run('build','postgres','frontend-tools','app','worker')
+        controller.run('build','postgres','app','worker')
         controller.run('up','-d','--wait','--wait-timeout','900','postgres','clamav')
         controller.ensure_search_extension()
         controller.run('run','--rm','--no-deps','migrate')
@@ -234,7 +253,7 @@ def update(controller):
     controller.environment['POSTGRES_STORAGE_FAMILY']=family
     private_write(controller.environment_path,'\n'.join(f'{key}={value}' for key,value in controller.environment.items())+'\n')
     try:
-        controller.run('pull','clamav','proxy');controller.run('build','postgres','frontend-tools','app','worker')
+        controller.run('pull','clamav','proxy');controller.run('build','postgres','app','worker')
     finally:
         controller.environment=previous
         private_write(controller.environment_path,'\n'.join(f'{key}={value}' for key,value in previous.items())+'\n')
@@ -242,6 +261,7 @@ def update(controller):
     controller.run('stop','proxy','worker','app')
     controller.use_release(release)
     for name,value in locked.items():controller.environment[name.upper()+'_IMAGE']=value
+    controller.environment.pop('NODE_IMAGE',None)  # earlier releases compiled the frontend on the server
     controller.environment['POSTGRES_STORAGE_FAMILY']=family
     private_write(controller.environment_path,'\n'.join(f'{key}={value}' for key,value in controller.environment.items())+'\n')
     try:

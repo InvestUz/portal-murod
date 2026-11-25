@@ -14,27 +14,30 @@ from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse
 from django.utils import timezone
-from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from . import models as m
-from .domain import search_fold
+from .domain import search_fold,storable_text
 from .errors import PortalError
 from .security import audit, throttle, managed, domain_write
 from .services import get_or_error
 
 def valid_ocr_quality(value):
     import math
-    if not isinstance(value,dict) or set(value)-{'engine','ocrPages','meanConfidence','lowConfidenceLines','profiles'}:
+    if not isinstance(value,dict) or set(value)-{'engine','ocrPages','meanConfidence','lowConfidenceLines','profiles','rotatedPages','sparsePages','embeddedImages','rotations'}:
         return False
     if 'engine' in value and (not isinstance(value['engine'],str) or len(value['engine'])>80):
         return False
-    for key in ['ocrPages','lowConfidenceLines']:
+    for key in ['ocrPages','lowConfidenceLines','rotatedPages','sparsePages','embeddedImages']:
         if key in value and (type(value[key]) is not int or not 0<=value[key]<=400000):
             return False
     confidence=value.get('meanConfidence')
     if confidence is not None and (type(confidence) not in {int,float} or not math.isfinite(confidence) or not 0<=confidence<=100):
+        return False
+    rotations=value.get('rotations',[])
+    if not isinstance(rotations,list) or len(rotations)>200 or any(type(v) is not int or v not in {0,90,180,270} for v in rotations):
         return False
     profiles=value.get('profiles',[])
     return isinstance(profiles,list) and len(profiles)<=12 and all(isinstance(v,str) and len(v)<=150 for v in profiles)
@@ -57,7 +60,7 @@ class UploadView(APIView):
         if not upload or upload.size==0 or upload.size>settings.MAX_UPLOAD_BYTES:
             raise PortalError('UPLOAD_SIZE_LIMIT')
         name=Path(upload.name.replace('\\','/')).name.replace('\r','').replace('\n','')[:180]
-        allowed={'DOCUMENT':{'.pdf','.docx'},'IMPORT':{'.csv','.xlsx'},'PHOTO':{'.jpg','.jpeg','.png','.webp'},'COVER':{'.jpg','.jpeg','.png','.webp'}}
+        allowed={'DOCUMENT':{'.pdf','.docx','.jpg','.jpeg','.png','.tif','.tiff'},'IMPORT':{'.csv','.xlsx'},'PHOTO':{'.jpg','.jpeg','.png','.webp'},'COVER':{'.jpg','.jpeg','.png','.webp'}}
         if Path(name).suffix.lower() not in allowed[purpose]:
             raise PortalError('UNSUPPORTED_FORMAT')
         digest=hashlib.sha256()
@@ -127,7 +130,7 @@ class FileDownloadView(APIView):
         obj=get_or_error(m.FileObject.objects,pk=id)
         authorize_download(obj,request.user)
         throttle(f'download:{request.user.pk}',120,60)
-        inline=obj.purpose in {'PHOTO','COVER'} or (obj.mime_type=='application/pdf' and request.query_params.get('inline')=='true')
+        inline=obj.purpose in {'PHOTO','COVER'} or (obj.mime_type in {'application/pdf','image/jpeg','image/png'} and request.query_params.get('inline')=='true')
         response=FileResponse(obj.file.open('rb'),as_attachment=not inline,filename=obj.original_name,content_type=obj.mime_type)
         response['X-Content-Type-Options']='nosniff'
         response['X-Frame-Options']='SAMEORIGIN'
@@ -152,6 +155,7 @@ class ReprocessView(APIView):
         return Response({'success':True})
 
 class WorkerView(APIView):
+    parser_classes=[JSONParser]
     authentication_classes=[]
     permission_classes=[AllowAny]
     def worker_access(self,request):
@@ -222,13 +226,35 @@ class WorkerHeartbeatView(WorkerView):
         m.WorkerHeartbeat.objects.update_or_create(name='file-worker',defaults={'seen_at':timezone.now(),'capabilities':{'ocrLanguages':languages,'processorSandbox':request.data.get('processorSandbox') is True}})
         return Response({'success':True})
 
+def fail_job(job,file,error):
+    job.status,job.error_code='ERROR',error
+    if job.kind=='SCAN':
+        file.security_status='SCAN_ERROR' if error.startswith('ANTIVIRUS') else 'REJECTED'
+        file.rejection_code=error
+        file.save(update_fields=['security_status','rejection_code'])
+    elif job.kind=='EXTRACT':
+        m.DocumentVersion.objects.filter(file=file).update(extraction_status='ERROR',extraction_error=error)
+    audit(None,'PROCESSING_FAILED','FILE',file.id,outcome='FAILED',metadata={'code':error,'kind':job.kind})
+
 class WorkerFileView(WorkerView):
     @extend_schema(exclude=True)
     def get(self,request,id):
         job=self.lease(request,id)
         if job.kind!='SCAN' and job.file.security_status!='APPROVED':
             raise PortalError('FILE_NOT_APPROVED',403)
-        return FileResponse(job.file.file.open('rb'),content_type='application/octet-stream',as_attachment=True,filename='input.bin')
+        try:
+            stream=job.file.file.open('rb')
+        except OSError:
+            # The stored bytes are gone (for example removed by a host antivirus): end the job in a visible error, never retry forever.
+            logging.getLogger('portal').error('Stored file is missing: file_id=%s kind=%s',job.file_id,job.kind)
+            with domain_write():
+                job=get_or_error(m.ProcessingJob.objects.select_for_update().select_related('file'),pk=id,status='RUNNING')
+                fail_job(job,job.file,'FILE_MISSING')
+                job.finished_at=timezone.now()
+                job.lease_hash=''
+                job.save()
+            return Response({'code':'FILE_MISSING'},status=410)
+        return FileResponse(stream,content_type='application/octet-stream',as_attachment=True,filename='input.bin')
 
 class WorkerResultView(WorkerView):
     @extend_schema(exclude=True)
@@ -244,18 +270,11 @@ class WorkerResultView(WorkerView):
             if not job.lease_expires or job.lease_expires<=timezone.now() or file.rejection_code=='DELETED':
                 raise PortalError('LEASE_EXPIRED',403)
             if error:
-                job.status,job.error_code='ERROR',error
-                if job.kind=='SCAN':
-                    file.security_status='SCAN_ERROR' if error.startswith('ANTIVIRUS') else 'REJECTED'
-                    file.rejection_code=error
-                    file.save(update_fields=['security_status','rejection_code'])
-                elif job.kind=='EXTRACT':
-                    m.DocumentVersion.objects.filter(file=file).update(extraction_status='ERROR',extraction_error=error)
-                audit(None,'PROCESSING_FAILED','FILE',file.id,outcome='FAILED',metadata={'code':error,'kind':job.kind})
+                fail_job(job,file,error)
             elif job.kind=='SCAN':
                 if result.get('status')!='APPROVED' or not result.get('scannerVersion') or not result.get('signatureVersion'):
                     raise PortalError('INCOMPLETE_SCAN_RESULT')
-                allowed_mime={'DOCUMENT':{'application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document'},'IMPORT':{'text/csv','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'},'PHOTO':{'image/jpeg'},'COVER':{'image/jpeg'}}
+                allowed_mime={'DOCUMENT':{'application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document','image/jpeg','image/png','image/tiff'},'IMPORT':{'text/csv','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'},'PHOTO':{'image/jpeg'},'COVER':{'image/jpeg'}}
                 if result.get('mimeType') not in allowed_mime[file.purpose]:
                     raise PortalError('INVALID_FILE_TYPE')
                 if result.get('cleanedBase64'):
@@ -294,13 +313,18 @@ class WorkerResultView(WorkerView):
                 pages=result.get('pages')
                 if pages is not None and (type(pages) is not int or pages>settings.MAX_OCR_PAGES or pages<0):
                     raise PortalError('PAGE_LIMIT')
+                # The parser is untrusted: its output must never fail the database write and retry forever.
+                text,search_text=storable_text(text),storable_text(search_text)
                 # Trash is reversible: finish indexing its existing versions as well.
                 m.DocumentVersion.objects.filter(file=file).update(extraction_status='READY',extraction_error='',extracted_text=text,normalized_text=search_fold(text+'\n'+search_text),pages=pages,ocr_quality=quality)
                 job.status='DONE'
             elif job.kind=='PARSE_IMPORT':
                 if not isinstance(result.get('headers'),list) or not isinstance(result.get('rows'),list) or len(result['rows'])>2000 or len(result['headers'])>50:
                     raise PortalError('INVALID_IMPORT_RESULT')
-                file.parsed_data={'headers':result['headers'],'rows':result['rows']}
+                numbers=result.get('rowNumbers')
+                if numbers is not None and (not isinstance(numbers,list) or len(numbers)!=len(result['rows']) or any(type(v) is not int or v<2 for v in numbers) or numbers!=sorted(set(numbers))):
+                    raise PortalError('INVALID_IMPORT_RESULT')
+                file.parsed_data={'headers':result['headers'],'rows':result['rows'],**({'rowNumbers':numbers} if numbers is not None else {})}
                 file.save(update_fields=['parsed_data'])
                 job.status='DONE'
             job.finished_at=timezone.now()
