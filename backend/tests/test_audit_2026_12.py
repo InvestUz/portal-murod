@@ -196,7 +196,7 @@ def test_readiness_reuses_a_recent_answer(settings,monkeypatch):
     calls=[]
     def checks():
         calls.append(1);return {'database':True}
-    settings.PRODUCTION=True
+    settings.PRODUCTION=True;settings.READINESS_CACHE_SECONDS=10
     monkeypatch.setattr('portal.operational.check_runtime',checks)
     assert [Client().get('/api/health/ready').status_code for _ in range(5)]==[200]*5
     assert len(calls)==1

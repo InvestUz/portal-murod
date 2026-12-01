@@ -130,6 +130,8 @@ OTP_TOTP_ISSUER = 'Toshkent Invest'
 OTP_TOTP_THROTTLE_FACTOR = 2
 WORKER_TOKEN = os.environ.get('WORKER_TOKEN', '')
 CLAMAV_HOST = os.environ.get('CLAMAV_HOST', '')
+# The public readiness probe repeats its storage write and ClamAV call at most this often.
+READINESS_CACHE_SECONDS = 10
 CLAMAV_PORT = int(os.environ.get('CLAMAV_PORT', 3310))
 OCR_LANGUAGES = os.environ.get('OCR_LANGUAGES', 'Latin+uzb_cyrl+rus+eng+tur')
 MAX_OCR_PAGES = int(os.environ.get('MAX_OCR_PAGES', 80))

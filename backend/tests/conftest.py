@@ -39,7 +39,8 @@ def runtime_settings(settings,tmp_path):
     settings.STORAGE_DRIVER='local'
     settings.STORAGES={'default':{'BACKEND':'django.core.files.storage.FileSystemStorage'},'staticfiles':{'BACKEND':'django.contrib.staticfiles.storage.StaticFilesStorage'}}
     from portal.operational import READY_CACHE
-    READY_CACHE.clear()  # every test sees a fresh readiness answer
+    READY_CACHE.clear()
+    settings.READINESS_CACHE_SECONDS=0  # tests see a fresh readiness answer; test_audit_2026_12 checks the cache itself
 
 @pytest.fixture
 def org(db):
