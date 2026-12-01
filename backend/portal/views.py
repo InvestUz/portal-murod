@@ -303,8 +303,8 @@ class ReadyView(LiveView):
         except Exception:
             return Response({'status':'not-ready'},status=503)
         if settings.PRODUCTION:
-            from .operational import check_runtime
-            ready=all(check_runtime().values())
+            from .operational import runtime_ready
+            ready=runtime_ready()
             return Response({'status':'ready' if ready else 'not-ready'},status=200 if ready else 503)
         return Response({'status':'core-ready','filePipeline':'requires-operational-check'})
 

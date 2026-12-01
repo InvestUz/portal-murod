@@ -13,7 +13,7 @@ import time
 from datetime import datetime,timezone
 from contextlib import contextmanager
 from pathlib import Path
-from .configuration import ConfigurationError,configure,private_write,read_environment,postgres_storage_identity,validate_postgres_lock
+from .configuration import ConfigurationError,adopt_security_policy,configure,private_write,read_environment,postgres_storage_identity,render_nginx,validate_networks,validate_postgres_lock,validate_trusted_proxies
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -71,6 +71,34 @@ class Controller:
         if len(key)!=32:raise ConfigurationError('Invalid recovery key')
         return key
     def backup_directory(self):return Path(self.installation['backupDirectory'])
+    def render_proxy_config(self):
+        """Writes .deploy/nginx.conf from this release's template and the stored network settings."""
+        private_write(self.directory/'nginx.conf',render_nginx(self.root,self.installation['hostname'],self.installation['allowNetworks'],self.installation.get('trustedProxies',[]),self.environment['EDGE_PROXY_TOKEN']),0o600)
+    def adopt_running_networks(self):
+        """Before an update re-renders nginx.conf, the networks of the running file win: IT may have edited
+        its allow-list by hand, and a new template must not silently open or close the portal. The running
+        file is kept as nginx.conf.previous and installation.json follows it. Raises before any downtime."""
+        path=self.directory/'nginx.conf'
+        running=path.read_text()
+        allowed=re.findall(r'^\s*allow ([0-9a-fA-F:./]+);',running,re.M)
+        proxies=re.findall(r'^\s*set_real_ip_from ([0-9./]+);',running,re.M)
+        changed=dict(self.installation)
+        if allowed:changed['allowNetworks']=validate_networks(allowed)
+        changed['trustedProxies']=validate_trusted_proxies(proxies)
+        render_nginx(self.root,changed['hostname'],changed['allowNetworks'],changed['trustedProxies'],self.environment['EDGE_PROXY_TOKEN'])
+        private_write(self.directory/'nginx.conf.previous',running,0o600)
+        if changed!=self.installation:
+            self.installation=changed
+            private_write(self.directory/'installation.json',json.dumps(changed,indent=2)+'\n')
+        return changed
+    def docker_edge_subnets(self):
+        """IPv4 subnets of the proxy's edge network: the host's own nginx reaches the container from its gateway."""
+        name=self.environment['COMPOSE_PROJECT_NAME']+'_edge'
+        done=subprocess.run(['docker','network','inspect','--format','{{range .IPAM.Config}}{{.Subnet}} {{end}}',name],env=self.process_environment,capture_output=True,text=True,timeout=15,check=False)
+        if done.returncode:raise ConfigurationError('Edge network '+name+' not found; start the portal once (install/update) first')
+        subnets=[value for value in done.stdout.split() if '.' in value]
+        if not subnets:raise ConfigurationError('Edge network has no IPv4 subnet')
+        return subnets
     def source_commit(self):
         try:return json.loads((self.root/'RELEASE-MANIFEST.json').read_text())['sourceCommit']
         except (OSError,KeyError):return 'source-checkout'
@@ -257,27 +285,68 @@ def update(controller):
     finally:
         controller.environment=previous
         private_write(controller.environment_path,'\n'.join(f'{key}={value}' for key,value in previous.items())+'\n')
+    previous_proxy=(controller.directory/'nginx.conf').read_bytes()
+    networks=controller.adopt_running_networks()
     backup=make_backup(controller,controller.backup_directory())
     controller.run('stop','proxy','worker','app')
     controller.use_release(release)
     for name,value in locked.items():controller.environment[name.upper()+'_IMAGE']=value
     controller.environment.pop('NODE_IMAGE',None)  # earlier releases compiled the frontend on the server
     controller.environment['POSTGRES_STORAGE_FAMILY']=family
+    policy=adopt_security_policy(controller.environment)
     private_write(controller.environment_path,'\n'.join(f'{key}={value}' for key,value in controller.environment.items())+'\n')
     try:
+        controller.render_proxy_config()
         controller.run('up','-d','--wait','--wait-timeout','900','postgres','clamav');controller.ensure_search_extension();controller.run('run','--rm','--no-deps','migrate')
-        controller.run('up','-d','--no-build','--no-deps','app','worker','proxy');controller.wait_ready()
-        return {'updated':release,'backup':str(backup),'checks':controller.runtime_check(pipeline=True,files=True)['checks']}
+        controller.run('up','-d','--no-build','--no-deps','app','worker')
+        # Recreated so the container mounts the newly written nginx.conf, not the file it held before.
+        controller.run('up','-d','--no-build','--no-deps','--force-recreate','proxy');controller.wait_ready()
+        return {'updated':release,'backup':str(backup),'securityPolicyChanged':policy,'allowNetworks':networks['allowNetworks'],'trustedProxies':networks['trustedProxies'],'checks':controller.runtime_check(pipeline=True,files=True)['checks']}
     except Exception as error:
         controller.run('stop','proxy','worker','app')
+        private_write(controller.directory/'nginx.conf',previous_proxy,0o600)
         raise ConfigurationError('Update failed; services stopped. Restore the pre-update snapshot: '+str(backup)) from error
+
+
+def set_network(controller,args):
+    """Changes the office/VPN allow-list and the trusted host proxy without reinstalling. The new nginx
+    configuration is tested inside the proxy image first; if it fails, the running one is kept."""
+    installation=dict(controller.installation)
+    if args.allow:installation['allowNetworks']=validate_networks(args.allow)
+    if args.no_trusted_proxy:installation['trustedProxies']=[]
+    elif args.docker_edge or args.trusted_proxy:
+        installation['trustedProxies']=validate_trusted_proxies((controller.docker_edge_subnets() if args.docker_edge else [])+(args.trusted_proxy or []))
+    if installation.get('trustedProxies'):
+        import ipaddress
+        proxies=[ipaddress.ip_network(value) for value in installation['trustedProxies']]
+        clients=[value for value in installation['allowNetworks'] if value not in {'127.0.0.1/32','::1/128'} and not any(ipaddress.ip_network(value).version==4 and ipaddress.ip_network(value).subnet_of(proxy) for proxy in proxies)]
+        # Behind a trusted proxy the ACL sees real users: an allow-list of only proxy/loopback addresses would lock everyone out.
+        if not clients:raise ConfigurationError('With a trusted proxy the allow-list must name the office/VPN networks: add --allow <CIDR>')
+    path=controller.directory/'nginx.conf';previous=path.read_bytes()
+    controller.installation=installation
+    try:
+        controller.render_proxy_config()
+        controller.run('run','--rm','--no-deps','--entrypoint','nginx','proxy','-t',capture=True)
+    except Exception:
+        controller.installation=json.loads((controller.directory/'installation.json').read_text())
+        private_write(path,previous,0o600)
+        raise
+    private_write(controller.directory/'installation.json',json.dumps(installation,indent=2)+'\n')
+    controller.run('up','-d','--no-build','--no-deps','--force-recreate','proxy')
+    return {'allowNetworks':installation['allowNetworks'],'trustedProxies':installation.get('trustedProxies',[])}
 
 
 def main():
     parser=argparse.ArgumentParser(description='Toshkent Invest: installation, checks and encrypted recovery. No JavaScript backend.')
     sub=parser.add_subparsers(dest='action',required=True)
     sub.add_parser('inspect-host')
-    config=sub.add_parser('configure');config.add_argument('--origin',required=True);config.add_argument('--bind',required=True);config.add_argument('--allow',action='append',required=True);config.add_argument('--tls-cert',required=True);config.add_argument('--tls-key',required=True);config.add_argument('--backup-dir',required=True);config.add_argument('--ca-file');config.add_argument('--project-name',default='toshkent-invest-portal')
+    config=sub.add_parser('configure');config.add_argument('--origin',required=True);config.add_argument('--bind',required=True);config.add_argument('--allow',action='append',required=True);config.add_argument('--tls-cert',required=True);config.add_argument('--tls-key',required=True);config.add_argument('--backup-dir',required=True);config.add_argument('--ca-file');config.add_argument('--project-name',default='toshkent-invest-portal');config.add_argument('--trusted-proxy',action='append',help='Private CIDR of a reverse proxy in front of the portal')
+    network=sub.add_parser('network',help='Change the allowed office/VPN networks or the trusted host proxy')
+    network.add_argument('--allow',action='append',help='Replace the office/VPN allow-list (repeat for each CIDR)')
+    proxy=network.add_mutually_exclusive_group()
+    proxy.add_argument('--docker-edge',action='store_true',help="Trust the host's nginx in front of 127.0.0.1 (the Docker edge network)")
+    proxy.add_argument('--trusted-proxy',action='append',help='Trust this private CIDR to set X-Forwarded-For')
+    proxy.add_argument('--no-trusted-proxy',action='store_true',help='Trust no proxy: the TCP peer is the client')
     sub.add_parser('doctor')
     install_parser=sub.add_parser('install');install_parser.add_argument('--admin-login',required=True);install_parser.add_argument('--admin-name',required=True);install_parser.add_argument('--password-stdin',action='store_true')
     bootstrap=sub.add_parser('bootstrap');bootstrap.add_argument('--username',required=True);bootstrap.add_argument('--name',required=True);bootstrap.add_argument('--password-stdin',action='store_true')
@@ -290,7 +359,7 @@ def main():
     try:
         if args.action=='inspect-host':result=inspect_host()
         elif args.action=='configure':
-            result=configure(ROOT,args.origin,args.bind,args.allow,args.tls_cert,args.tls_key,backup_directory=args.backup_dir,ca_file=args.ca_file,project_name=args.project_name)
+            result=configure(ROOT,args.origin,args.bind,args.allow,args.tls_cert,args.tls_key,backup_directory=args.backup_dir,ca_file=args.ca_file,project_name=args.project_name,trusted_proxies=args.trusted_proxy)
         else:
             controller=Controller()
             if platform.system()!='Linux':raise ConfigurationError('Run operations inside a Linux VM/server')
@@ -327,6 +396,9 @@ def main():
                             subprocess.run(command,check=True,timeout=30)
                     result={'unitFiles':names,'enabled':args.enable}
                 elif args.action=='update':result=update(controller)
+                elif args.action=='network':
+                    if not (args.allow or args.docker_edge or args.trusted_proxy or args.no_trusted_proxy):raise ConfigurationError('Nothing to change: give --allow and/or a proxy option')
+                    result=set_network(controller,args)
         print(json.dumps(result,ensure_ascii=False,indent=2))
     except OperationBusy as error:
         if args.action in {'check','status'}:

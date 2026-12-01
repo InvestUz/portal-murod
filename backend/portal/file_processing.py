@@ -194,6 +194,17 @@ def validate_structure(data,name,purpose):
         raise ProcessingError('TYPE_MISMATCH')
     return expected
 
+def safe_open_action(value):
+    """Word, Acrobat and scanners write /OpenAction to open the document at a page and zoom: a
+    destination array, or a /GoTo action with no chained /Next. Anything else that runs on open stays refused."""
+    if hasattr(value,'get_object'):
+        value=value.get_object()
+    if isinstance(value,list):
+        return True
+    if isinstance(value,dict):
+        return str(value.get('/S',''))=='/GoTo' and '/Next' not in value and set(map(str,value))<={'/Type','/S','/D'}
+    return False
+
 def pdf_reader(data,max_pages):
     from pypdf import PdfReader
     reader=PdfReader(io.BytesIO(data),strict=True)
@@ -211,11 +222,13 @@ def pdf_reader(data,max_pages):
             return
         visited.add(id(obj))
         if isinstance(obj,dict):
-            if set(map(str,obj))&{'/JavaScript','/JS','/Launch','/EmbeddedFiles','/RichMedia','/XFA','/AA','/OpenAction'}:
+            if set(map(str,obj))&{'/JavaScript','/JS','/Launch','/EmbeddedFiles','/RichMedia','/XFA','/AA'}:
+                raise ProcessingError('ACTIVE_CONTENT')
+            if '/OpenAction' in obj and not safe_open_action(obj['/OpenAction']):
                 raise ProcessingError('ACTIVE_CONTENT')
             if '/URI' in obj and urlsplit(str(obj['/URI']).strip()).scheme.lower() not in {'http','https','mailto'}:
                 raise ProcessingError('ACTIVE_CONTENT')
-            if str(obj.get('/S','')) in {'/SubmitForm','/ImportData','/GoToR','/GoToE','/Rendition','/Sound','/Movie'}:
+            if str(obj.get('/S','')) in {'/SubmitForm','/ImportData','/GoToR','/GoToE','/Rendition','/Sound','/Movie','/Launch','/JavaScript'}:
                 raise ProcessingError('ACTIVE_CONTENT')
             for value in obj.values():
                 if isinstance(value,(dict,list)) or hasattr(value,'get_object'):

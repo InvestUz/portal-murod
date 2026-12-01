@@ -1,4 +1,6 @@
 """Runtime checks; no public endpoint exposes the detailed results."""
+import threading
+import time
 import uuid
 from datetime import timedelta
 from django.conf import settings
@@ -42,3 +44,18 @@ def check_runtime():
     except Exception:
         checks['worker']=False;checks['ocrModels']=False;checks['processorSandbox']=False
     return checks
+
+
+READY_CACHE={}
+READY_LOCK=threading.Lock()
+READY_MAX_AGE=10
+
+def runtime_ready():
+    """The unauthenticated readiness probe writes a storage file and calls ClamAV. Repeated calls reuse
+    the last answer for a few seconds, and concurrent callers wait for one check instead of starting many."""
+    with READY_LOCK:
+        if READY_CACHE and time.monotonic()-READY_CACHE['at']<READY_MAX_AGE:
+            return READY_CACHE['ready']
+        ready=all(check_runtime().values())
+        READY_CACHE.update(at=time.monotonic(),ready=ready)
+        return ready

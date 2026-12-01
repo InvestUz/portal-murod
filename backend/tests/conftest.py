@@ -38,6 +38,8 @@ def runtime_settings(settings,tmp_path):
     settings.WORKER_TOKEN='test-worker-only-'+('x'*48)
     settings.STORAGE_DRIVER='local'
     settings.STORAGES={'default':{'BACKEND':'django.core.files.storage.FileSystemStorage'},'staticfiles':{'BACKEND':'django.contrib.staticfiles.storage.StaticFilesStorage'}}
+    from portal.operational import READY_CACHE
+    READY_CACHE.clear()  # every test sees a fresh readiness answer
 
 @pytest.fixture
 def org(db):

@@ -74,7 +74,7 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_SECURE = PRODUCTION or os.environ.get('SECURE_COOKIES') == 'true'
 SESSION_COOKIE_AGE = int(os.environ.get('SESSION_TTL_SECONDS', 43200))
-SESSION_IDLE_SECONDS = int(os.environ.get('SESSION_IDLE_SECONDS', 43200))
+SESSION_IDLE_SECONDS = int(os.environ.get('SESSION_IDLE_SECONDS', 3600))
 CSRF_COOKIE_NAME = 'ti_csrf'
 CSRF_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
@@ -125,7 +125,7 @@ DATA_UPLOAD_MAX_NUMBER_FILES = 1
 REQUIRE_MFA = os.environ.get('REQUIRE_MFA', 'none')
 if REQUIRE_MFA not in {'none','privileged','all'}:
     raise RuntimeError('Unknown MFA policy.')
-REQUIRE_PASSWORD_CHANGE = os.environ.get('REQUIRE_PASSWORD_CHANGE', 'false') == 'true'
+REQUIRE_PASSWORD_CHANGE = os.environ.get('REQUIRE_PASSWORD_CHANGE', 'true') == 'true'
 OTP_TOTP_ISSUER = 'Toshkent Invest'
 OTP_TOTP_THROTTLE_FACTOR = 2
 WORKER_TOKEN = os.environ.get('WORKER_TOKEN', '')
