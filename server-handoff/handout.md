@@ -17,12 +17,12 @@
 - **Портал**: сотрудники, структура, офисы, новости, документы с поиском внутри сканов, корзина, роли «сотрудник», HR, администратор; языки UZ / RU / EN. Вход по логину и паролю, сессия 12 часов ([ADR 003](../docs/adr/003-password-login-and-three-ui-languages.md)).
 - **Состав на сервере**: один Linux-сервер, Docker Compose, контейнеры `proxy` (Nginx, HTTPS), `app` (Django), `worker` (проверка файлов и OCR), `postgres` 17, `clamav`. Наружу открыт один порт HTTPS на частном IP. Node.js на сервере нет.
 - **Управление**: `portalctl` (Python, стандартная библиотека).
-- **Архив для установки**: артефакт `release-package` последнего зелёного запуска [CI на `main`](https://github.com/Murod-trd/portal-murod/actions/workflows/ci.yml?query=branch%3Amain). Открыть запуск, внизу раздел Artifacts (нужен вход в GitHub). Внутри скачанного файла лежат ZIP релиза и `.sha256`. Клон репозитория для установки не подходит. Артефакт хранится 30 дней: после скачивания сохранить копию у себя.
+- **Архив для установки**: артефакт `release-package` последнего зелёного запуска [CI на `main`](https://github.com/InvestUz/portal-murod/actions/workflows/ci.yml?query=branch%3Amain). Открыть запуск, внизу раздел Artifacts (нужен вход в GitHub). Внутри скачанного файла лежат ZIP релиза и `.sha256`. Клон репозитория для установки не подходит. Артефакт хранится 30 дней: после скачивания сохранить копию у себя.
 - **Не передаются**: пароли, ключи, сертификаты, данные сотрудников. Секреты создаёт `portalctl configure` на сервере.
 
 ## Б. Состояние на 24.11.2026
 
-| Проверено в CI для кода rc.13 ([запуск](https://github.com/Murod-trd/portal-murod/actions/runs/45383497043), коммит `12408f0`) | Результат |
+| Проверено в CI для кода rc.13 (коммит [`12408f0`](https://github.com/InvestUz/portal-murod/commit/12408f0); журнал запуска удалён вместе с прежним репозиторием `Murod-trd/portal-murod`) | Результат |
 |---|---|
 | Тесты backend на PostgreSQL | 477 прошли, 2 пропущены (OCR: в CI нет его программ) |
 | Тесты упаковщика | 11 прошли |
@@ -122,9 +122,9 @@ for h in registry-1.docker.io dl-cdn.alpinelinux.org pypi.org files.pythonhosted
 Вариант А: владелец загрузил ZIP и `.sha256`. Вариант Б, если владелец сам выполнил `gh auth login` на сервере:
 
 ```bash
-gh run list -R Murod-trd/portal-murod -b main -w CI -L 5 --json databaseId,conclusion,headSha,createdAt
+gh run list -R InvestUz/portal-murod -b main -w CI -L 5 --json databaseId,conclusion,headSha,createdAt
 mkdir -p /root/portal-release && cd /root/portal-release
-gh run download <ID зелёного запуска> -R Murod-trd/portal-murod -n release-package
+gh run download <ID зелёного запуска> -R InvestUz/portal-murod -n release-package
 ```
 
 Артефакт хранится 30 дней. Если он истёк, попросить владельца запустить CI вручную (GitHub → Actions → CI → Run workflow, ветка `main`).
