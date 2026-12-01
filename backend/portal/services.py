@@ -124,6 +124,9 @@ def archive_employee(user,id,data):
         accounts=m.UserAccount.objects.filter(employee=e,user__is_active=True)
         if accounts.filter(role='ADMIN').exists() and not m.UserAccount.objects.filter(role='ADMIN',user__is_active=True).exclude(employee=e).exists():
             raise PortalError('LAST_ADMIN',409)
+        # Archiving blocks the linked account: only an administrator may switch off an administrator.
+        if accounts.filter(role='ADMIN').exists() and user.portal_account.role!='ADMIN':
+            raise PortalError('FORBIDDEN',403)
         reports=e.reports.filter(status='ACTIVE')
         replacement=None
         if data.get('replacementManagerId'):

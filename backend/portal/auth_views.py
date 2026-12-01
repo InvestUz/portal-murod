@@ -40,14 +40,19 @@ class LoginView(APIView):
     @extend_schema(operation_id='LoginView_post', request=OpenApiTypes.OBJECT, responses=response_for('LoginView','post'))
     def post(self,request):
         data=validated(LoginInput,request.data)
-        throttle(f'login-ip:{request.META.get("PORTAL_CLIENT_IP",request.META.get("REMOTE_ADDR", "local"))}',600,300)
-        user_key=f'login-user:{data["username"].lower()}'
+        client=request.META.get('PORTAL_CLIENT_IP',request.META.get('REMOTE_ADDR','local'))
+        ip_key=f'login-ip:{client}'
+        throttle(ip_key,600,300)
+        # Per username AND client address: guesses from one address cannot lock the account for everyone else.
+        user_key=f'login-user:{data["username"].lower()}:{client}'
         # Counted before the password check (so parallel guesses cannot exceed the limit) and refunded on success: only failures consume the budget.
         throttle(user_key,10,300)
         user=authenticate(request=request._request,username=data['username'],password=data['password'])
         if not user or not hasattr(user,'portal_account'):
             raise PortalError('INVALID_CREDENTIALS',401)
         refund_throttle(user_key)
+        # A morning of correct sign-ins through one office address must not close the login.
+        refund_throttle(ip_key)
         login(request._request,user)
         now=time.time()
         request.session['login_at']=now
@@ -112,9 +117,10 @@ class MFAStartView(AccountView):
     def post(self,request):
         if requires_password_change(request.user.portal_account):
             raise PortalError('PASSWORD_CHANGE_REQUIRED',403)
+        # Limited before the password is checked: a stolen session must not become a password-guessing oracle.
+        throttle(f'mfa-start:{request.user.pk}',5,300)
         if set(request.data)-{'password'} or not request.user.check_password(str(request.data.get('password',''))):
             raise PortalError('INVALID_CREDENTIALS')
-        throttle(f'mfa-start:{request.user.pk}',5,300)
         if request.user.totpdevice_set.filter(confirmed=True).exists():
             raise PortalError('MFA_ALREADY_ENROLLED',409)
         request.user.totpdevice_set.filter(confirmed=False).delete()

@@ -7,7 +7,8 @@ http {
   server_tokens off;
   log_format privacy '$time_iso8601 status=$status bytes=$body_bytes_sent seconds=$request_time upstream=$upstream_status';
   access_log /dev/stdout privacy;
-  error_log /dev/null crit;
+  # Errors (upstream failures, refused requests) go to the container log so IT can find the cause.
+  error_log /dev/stderr error;
   client_max_body_size 21m;
   client_body_timeout 20s;
   client_header_timeout 10s;
@@ -28,6 +29,9 @@ http {
     # Docker DNS is asked again every 10s: a restarted API container may get another address.
     resolver 127.0.0.11 valid=10s ipv6=off;
     set $portal_api http://app:8000;
+    # A trusted host proxy in front (installation.json trustedProxies) passes the client address in
+    # X-Forwarded-For; realip makes it $remote_addr, so limits, the ACL and the audit see the real client.
+@@REAL_IP@@
 @@NETWORK_ACL@@
     limit_req_status 429;
     # An oversized upload is refused by nginx itself; answer in the API's error shape so the SPA can show its message.

@@ -265,8 +265,22 @@ sleep 150; systemctl status toshkent-portal-health.service --no-pager | head -15
    ```
 
 3. `cd portal && python3 portalctl doctor && python3 portalctl update`, затем `systemctl start` обоих таймеров. Обновление на тот же номер `RELEASE` запрещено. Старый каталог не удалять до подтверждения владельца.
-4. `update` не пересоздаёт `.deploy/nginx.conf`. При переходе с rc.12 (с согласия владельца, после копии файла с правами 0600) внести в него те же правки, что в `deploy/nginx.conf.in`: строки `resolver` и `set $portal_api`, три `proxy_pass $portal_api;`. Затем `nginx -t` и перезапуск `proxy`. В файле есть секрет: не выводить целиком.
-5. Смена семейства хранения PostgreSQL автоматически запрещена: [POSTGRES_MIGRATION_RU.md](../docs/POSTGRES_MIGRATION_RU.md).
+4. С rc.14 `update` сам пересобирает `.deploy/nginx.conf` из шаблона нового релиза. Список разрешённых сетей (`allow`) берётся из работающего файла, так что ручные правки ИТ сохраняются; прежний файл остаётся в `.deploy/nginx.conf.previous`. В ответе `update` видны `allowNetworks`, `trustedProxies` и `securityPolicyChanged`. В файле есть секрет: не выводить целиком.
+5. **Один раз после перехода на rc.14**, если перед порталом стоит nginx самого сервера (порт портала на `127.0.0.1`): включить передачу реального IP пользователей.
+
+   ```bash
+   python3 portalctl network --docker-edge
+   ```
+
+   После этого список сетей портала проверяет настоящий адрес пользователя, а не шлюз Docker. Поэтому в нём должны быть офисные и VPN-сети. Если там сейчас только сеть Docker (172.x), задать их одной командой вместе с `--docker-edge`, перечислив все сети:
+
+   ```bash
+   python3 portalctl network --docker-edge --allow <офис CIDR> --allow <VPN CIDR>
+   ```
+
+   Команда сначала проверяет конфигурацию (`nginx -t`) и только потом перезапускает `proxy`; при ошибке работающая конфигурация не меняется. nginx сервера должен передавать `X-Forwarded-For` (`proxy_set_header X-Forwarded-For $remote_addr;` или `$proxy_add_x_forwarded_for`).
+6. По [ADR 005](../docs/adr/005-issued-password-change-and-idle-hour.md) после rc.14 каждый, кто ещё входит с выданным паролем (включая первого администратора), при следующем входе задаёт свой пароль. Сессия закрывается после часа бездействия.
+7. Смена семейства хранения PostgreSQL автоматически запрещена: [POSTGRES_MIGRATION_RU.md](../docs/POSTGRES_MIGRATION_RU.md).
 
 ## 11. Ошибки
 

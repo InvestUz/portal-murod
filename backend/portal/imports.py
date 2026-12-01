@@ -93,6 +93,9 @@ def preview_import(user,file_id,mapping=None):
             existing=m.Employee.objects.filter(employee_number=row['employeeNumber']).first()
             if not existing:
                 row_errors.append({'field':'employeeNumber','code':'UNKNOWN_EMPLOYEE_NUMBER'})
+            elif existing.status!='ACTIVE':
+                # An archived card is restored explicitly by HR, never rewritten in passing by an import.
+                row_errors.append({'field':'employeeNumber','code':'EMPLOYEE_ARCHIVED'})
         matches=duplicate_names(data.get('displayName',''),existing.pk if existing else None)
         # A repeated name inside this same file must also be explicitly confirmed.
         in_file=any(normalize(p['data'].get('displayName',''))==normalize(data.get('displayName','')) for p in prepared)
@@ -129,6 +132,8 @@ def commit_import(user,id,body):
                 if not row['existingId']:
                     raise PortalError('IMPORT_TARGET_REQUIRED',409,{'row':row['row']})
                 target=get_or_error(m.Employee.objects.select_for_update(),pk=row['existingId'])
+                if target.status!='ACTIVE':
+                    raise PortalError('EMPLOYEE_ARCHIVED',409,{'row':row['row']})
                 if target.updated_at.isoformat()!=row['updatedAt']:
                     raise PortalError('STALE_IMPORT_PREVIEW',409,{'row':row['row']})
             elif row['existingId']:

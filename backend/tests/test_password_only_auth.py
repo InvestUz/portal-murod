@@ -25,15 +25,26 @@ def test_issued_password_opens_portal_without_setup(factory,password_only,role):
 
 
 @pytest.mark.django_db
-def test_password_only_session_survives_lunch_break(factory,password_only,settings):
+def test_password_only_session_survives_a_short_break(factory,password_only,settings):
+    # ADR 005: an hour of inactivity ends the session; an active working day still fits in 12 hours.
     _,_,api=factory(ready=False)
     session=api.client.session
-    session['last_seen_at']=time.time()-3600
+    session['last_seen_at']=time.time()-50*60
     session['login_at']=time.time()-7200
     session.save()
     assert settings.SESSION_COOKIE_AGE==43200
-    assert settings.SESSION_IDLE_SECONDS==43200
+    assert settings.SESSION_IDLE_SECONDS==3600
     assert api.get('/api/v1/employees').status_code==200
+
+
+@pytest.mark.django_db
+def test_password_only_session_ends_after_an_idle_hour(factory,password_only,settings):
+    _,_,api=factory(ready=False)
+    session=api.client.session
+    session['last_seen_at']=time.time()-61*60
+    session.save()
+    response=api.get('/api/v1/employees')
+    assert response.status_code==401 and response.json()['code']=='SESSION_EXPIRED'
 
 
 @pytest.mark.django_db

@@ -76,6 +76,44 @@ def validate_networks(values):
     if not networks:raise ConfigurationError('At least one office/VPN network is required')
     return sorted(set(networks+['127.0.0.1/32','::1/128']))
 
+PRIVATE_NETWORKS=[ipaddress.ip_network(network) for network in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','127.0.0.0/8']]
+
+def validate_trusted_proxies(values):
+    """Addresses of a reverse proxy on this server or the private network (the host's nginx reaches the
+    container from the Docker bridge). Only these may set the client address in X-Forwarded-For."""
+    proxies=[]
+    for value in values or []:
+        try:network=ipaddress.IPv4Network(value,strict=True)
+        except ValueError as error:raise ConfigurationError('Use an exact private IPv4 CIDR for a trusted proxy') from error
+        if not any(network.subnet_of(private) for private in PRIVATE_NETWORKS):
+            raise ConfigurationError('A trusted proxy must be a private or loopback address')
+        proxies.append(str(network))
+    return sorted(set(proxies))
+
+def render_nginx(root,hostname,networks,proxies,edge_token):
+    """One renderer for configure, update and `portalctl network`: a new release always carries its template to the server."""
+    template=(Path(root)/'deploy/nginx.conf.in').read_text()
+    acl='\n'.join('    allow '+network+';' for network in networks)+'\n    deny all;'
+    if proxies:
+        real_ip='\n'.join('    set_real_ip_from '+proxy+';' for proxy in proxies)+'\n    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;'
+    else:
+        real_ip='    # No trusted proxy: the TCP peer is the client.'
+    rendered=template.replace('@@REAL_IP@@',real_ip).replace('@@NETWORK_ACL@@',acl).replace('@@EDGE_PROXY_TOKEN@@',edge_token).replace('@@SERVER_NAME@@',hostname)
+    if '@@' in rendered:raise ConfigurationError('The nginx template has an unknown placeholder')
+    return rendered
+
+# Owner decision 01.12.2026 (ADR 005): an issued password is changed at first sign-in; one idle hour ends a session.
+SECURITY_POLICY={'REQUIRE_PASSWORD_CHANGE':'true','SESSION_TTL_SECONDS':'43200','SESSION_IDLE_SECONDS':'3600'}
+# Values configure wrote before ADR 005. Only these are moved forward on update; anything IT set by hand stays.
+PREVIOUS_POLICY={'REQUIRE_PASSWORD_CHANGE':'false','SESSION_IDLE_SECONDS':'43200'}
+
+def adopt_security_policy(environment):
+    changed={}
+    for key,old in PREVIOUS_POLICY.items():
+        if environment.get(key,old)==old:
+            environment[key]=SECURITY_POLICY[key];changed[key]=SECURITY_POLICY[key]
+    return changed
+
 def read_environment(path):
     values={}
     for line in Path(path).read_text().splitlines():
@@ -102,12 +140,12 @@ def validate_certificate(cert,key,hostname):
     if public_cert.strip()!=public_key.strip():raise ConfigurationError('TLS certificate does not match its private key')
     return cert.read_bytes(),key.read_bytes()
 
-def configure(root,origin,bind,networks,cert,key,validate_tls=True,backup_directory=None,ca_file=None,project_name='toshkent-invest-portal'):
+def configure(root,origin,bind,networks,cert,key,validate_tls=True,backup_directory=None,ca_file=None,project_name='toshkent-invest-portal',trusted_proxies=None):
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}',project_name):raise ConfigurationError('Invalid Compose project name')
     root=Path(root).resolve();directory=root/'.deploy'
     backups=Path(backup_directory).expanduser() if backup_directory else root.parent/'portal-backups'
     if not backups.is_absolute() or backups.resolve().is_relative_to(root):raise ConfigurationError('Use an absolute backup directory outside the release checkout')
-    origin,hostname,port=validate_origin(origin);bind=validate_bind(bind);networks=validate_networks(networks)
+    origin,hostname,port=validate_origin(origin);bind=validate_bind(bind);networks=validate_networks(networks);proxies=validate_trusted_proxies(trusted_proxies)
     if (directory/'portal.env').exists():raise ConfigurationError('Configuration already exists; secrets were preserved. Use the existing installation.')
     cert_bytes,key_bytes=validate_certificate(cert,key,hostname) if validate_tls else (Path(cert).read_bytes(),Path(key).read_bytes())
     images=json.loads((root/'deploy/images.lock.json').read_text())
@@ -116,7 +154,7 @@ def configure(root,origin,bind,networks,cert,key,validate_tls=True,backup_direct
         raise ConfigurationError('Image lock must contain all four immutable references')
     installation_id=secrets.token_hex(16)
     family=validate_postgres_lock(images)
-    values={'PORTAL_INSTALLATION_ID':installation_id,'PORTAL_IMAGE_PREFIX':project_name,'PORTAL_RELEASE':(root/'RELEASE').read_text().strip(),'COMPOSE_PROJECT_NAME':project_name,'APP_ENV':'production','APP_ORIGIN':origin,'ALLOWED_HOSTS':hostname,'BIND_ADDRESS':bind,'TLS_PORT':str(port),'STORAGE_DRIVER':'filesystem','REQUIRE_MFA':'none','REQUIRE_PASSWORD_CHANGE':'false','SESSION_TTL_SECONDS':'43200','SESSION_IDLE_SECONDS':'43200','PRIVATE_STORAGE_DIR':'/var/lib/portal/files','BACKUP_RETENTION_DAYS':'14'}
+    values={'PORTAL_INSTALLATION_ID':installation_id,'PORTAL_IMAGE_PREFIX':project_name,'PORTAL_RELEASE':(root/'RELEASE').read_text().strip(),'COMPOSE_PROJECT_NAME':project_name,'APP_ENV':'production','APP_ORIGIN':origin,'ALLOWED_HOSTS':hostname,'BIND_ADDRESS':bind,'TLS_PORT':str(port),'STORAGE_DRIVER':'filesystem','REQUIRE_MFA':'none',**SECURITY_POLICY,'PRIVATE_STORAGE_DIR':'/var/lib/portal/files','BACKUP_RETENTION_DAYS':'14'}
     for name in ['DJANGO_SECRET_KEY','WORKER_TOKEN','EDGE_PROXY_TOKEN','POSTGRES_PASSWORD','POSTGRES_OWNER_PASSWORD','POSTGRES_ADMIN_PASSWORD']:
         values[name]=secrets.token_urlsafe(48)
     values.update({name.upper()+'_IMAGE':image for name,image in images['images'].items()})
@@ -128,11 +166,8 @@ def configure(root,origin,bind,networks,cert,key,validate_tls=True,backup_direct
         if ca_file:private_write(temporary/'tls/ca.pem',Path(ca_file).read_bytes(),0o644)
         private_write(temporary/'keys/backup.key',secrets.token_bytes(32))
         private_write(temporary/'portal.env','\n'.join(f'{key}={value}' for key,value in values.items())+'\n')
-        private_write(temporary/'installation.json',json.dumps({'format':1,'installationId':installation_id,'origin':origin,'hostname':hostname,'bind':bind,'port':port,'allowNetworks':networks,'storage':'filesystem','backupDirectory':str(backups.resolve())},indent=2)+'\n')
-        template=(root/'deploy/nginx.conf.in').read_text()
-        acl='\n'.join('    allow '+network+';' for network in networks)+'\n    deny all;'
-        template=template.replace('@@NETWORK_ACL@@',acl).replace('@@EDGE_PROXY_TOKEN@@',values['EDGE_PROXY_TOKEN']).replace('@@SERVER_NAME@@',hostname)
-        private_write(temporary/'nginx.conf',template,0o600)
+        private_write(temporary/'installation.json',json.dumps({'format':1,'installationId':installation_id,'origin':origin,'hostname':hostname,'bind':bind,'port':port,'allowNetworks':networks,'trustedProxies':proxies,'storage':'filesystem','backupDirectory':str(backups.resolve())},indent=2)+'\n')
+        private_write(temporary/'nginx.conf',render_nginx(root,hostname,networks,proxies,values['EDGE_PROXY_TOKEN']),0o600)
         temporary.replace(directory)
     finally:
         if temporary.exists():shutil.rmtree(temporary)
