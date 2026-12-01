@@ -194,6 +194,8 @@ class UserView(APIView):
             if 'employee' in data:
                 data['employee']=current_reference(data['employee'],Employee,status='ACTIVE')
             a=get_or_error(UserAccount.objects.select_for_update().select_related('user'),user_id=id)
+            if data.get('employee') and UserAccount.objects.filter(employee=data['employee']).exclude(pk=a.pk).exists():
+                raise PortalError('EMPLOYEE_ALREADY_LINKED',409)
             if a.role=='ADMIN' and (data.get('role','ADMIN')!='ADMIN' or data.get('active') is False) and not UserAccount.objects.filter(role='ADMIN',user__is_active=True).exclude(pk=a.pk).exists():
                 raise PortalError('LAST_ADMIN',409)
             if data.get('active') and a.employee_id and a.employee.status!='ACTIVE':

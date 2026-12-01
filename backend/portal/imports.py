@@ -49,6 +49,7 @@ def preview_import(user,file_id,mapping=None):
     columns={key:headers.index(value) for key,value in mapping.items() if value in headers}
     prepared=[]
     errors=[]
+    seen_numbers=set()
     numbers=file.parsed_data.get('rowNumbers')
     if not isinstance(numbers,list) or len(numbers)!=len(file.parsed_data['rows']):
         # Older parsed data has no real row numbers: assume no blank rows were dropped.
@@ -90,6 +91,10 @@ def preview_import(user,file_id,mapping=None):
                 row_errors.append({'field':'row','code':'VALIDATION_ERROR','details':remaining,'fieldCodes':error_codes(remaining)})
         existing=None
         if row.get('employeeNumber'):
+            # Each row of one card would see the card already changed by the row before it: one row per number.
+            if row['employeeNumber'] in seen_numbers:
+                row_errors.append({'field':'employeeNumber','code':'DUPLICATE_IN_FILE'})
+            seen_numbers.add(row['employeeNumber'])
             existing=m.Employee.objects.filter(employee_number=row['employeeNumber']).first()
             if not existing:
                 row_errors.append({'field':'employeeNumber','code':'UNKNOWN_EMPLOYEE_NUMBER'})
